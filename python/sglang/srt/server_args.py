@@ -973,7 +973,7 @@ class ServerArgs:
             "--schedule-policy",
             type=str,
             default=ServerArgs.schedule_policy,
-            choices=["lpm", "random", "fcfs", "dfs-weight", "lof"],
+            choices=["lpm", "random", "fcfs", "dfs-weight", "lof", "vtc", "dlpm"],
             help="The scheduling policy of the requests.",
         )
         parser.add_argument(

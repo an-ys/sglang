@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
 import torch
 
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.vtc import VTCHandler
 from sglang.srt.mem_cache.allocator import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.radix_cache import RadixCache, TreeNode
@@ -64,6 +65,7 @@ class CacheAwarePolicy(Enum):
 
     LPM = "lpm"  # longest prefix match
     DFS_WEIGHT = "dfs-weight"  # depth-first search weighting
+    DLPM = "dlpm"  # deficit longest prefix match
 
 
 class CacheAgnosticPolicy(Enum):
@@ -72,6 +74,7 @@ class CacheAgnosticPolicy(Enum):
     FCFS = "fcfs"  # first come first serve
     LOF = "lof"  # longest output first
     RANDOM = "random"
+    VTC = "vtc" # virtual token counter
 
 
 class SchedulePolicy:
@@ -95,9 +98,8 @@ class SchedulePolicy:
             disable=False,
         )
 
-    def calc_priority(self, waiting_queue: List[Req]) -> bool:
-        if self.policy == CacheAgnosticPolicy.FCFS:
-            # A shortcut for FCFS
+    def calc_priority(self, waiting_queue: List[Req], vtc_handler: VTCHandler = None) -> bool:
+        if self.policy in [CacheAgnosticPolicy.FCFS, CacheAgnosticPolicy.VTC]:
             return False
 
         policy = self._determine_active_policy(waiting_queue)
@@ -114,15 +116,22 @@ class SchedulePolicy:
                 )
             elif policy == CacheAwarePolicy.DFS_WEIGHT:
                 SchedulePolicy._sort_by_dfs_weight(waiting_queue, self.tree_cache)
+            elif policy == CacheAwarePolicy.DLPM:
+                SchedulePolicy._sort_by_deficit_longest_prefix(
+                    waiting_queue, temporary_deprioritized
+                )
             else:
                 raise ValueError(f"Unknown CacheAware Policy: {policy=}")
         else:
             if policy == CacheAgnosticPolicy.FCFS:
                 pass
             elif policy == CacheAgnosticPolicy.LOF:
-                SchedulePolicy._sort_by_longest_output(waiting_queue)
+                waiting_queue = SchedulePolicy._sort_by_longest_output(waiting_queue)
             elif policy == CacheAgnosticPolicy.RANDOM:
-                SchedulePolicy._sort_randomly(waiting_queue)
+                waiting_queue = SchedulePolicy._sort_randomly(waiting_queue)
+            elif policy == CacheAgnosticPolicy.VTC:
+                pass
+                # waiting_queue = SchedulePolicy._sort_by_virtual_token_counter(waiting_queue, vtc_handler)
             else:
                 raise ValueError(f"Unknown CacheAgnostic Policy: {policy=}")
 
@@ -198,7 +207,7 @@ class SchedulePolicy:
     @staticmethod
     def _sort_by_longest_prefix(
         waiting_queue: List[Req], temporary_deprioritized: Set[int]
-    ) -> None:
+    ) -> List[Req]:
         """Sorts the waiting queue based on the longest prefix match."""
         waiting_queue.sort(
             key=lambda r: (
@@ -207,11 +216,12 @@ class SchedulePolicy:
                 else float("inf")
             )
         )
+        return waiting_queue
 
     @staticmethod
     def _sort_by_dfs_weight(
         waiting_queue: List[Req], tree_cache: BasePrefixCache
-    ) -> None:
+    ) -> List[Req]:
         """Sorts the waiting queue based on a depth-first search weighting."""
         last_node_to_reqs = defaultdict(list)
         for req in waiting_queue:
@@ -229,16 +239,32 @@ class SchedulePolicy:
             last_node_to_reqs,
             waiting_queue,
         )
+        return waiting_queue
+    
+    @staticmethod
+    def _sort_by_deficit_longest_prefix(
+        waiting_queue: List[Req], tree_cache: BasePrefixCache
+    ) -> List[Req]:
+        return SchedulePolicy._sort_by_longest_prefix(waiting_queue, tree_cache)
+
 
     @staticmethod
-    def _sort_by_longest_output(waiting_queue: List[Req]) -> None:
+    def _sort_by_longest_output(waiting_queue: List[Req]) -> List[Req]:
         """Sorts the waiting queue based on the longest output (max_new_tokens)."""
         waiting_queue.sort(key=lambda x: -x.sampling_params.max_new_tokens)
+        return waiting_queue
 
     @staticmethod
-    def _sort_randomly(waiting_queue: List[Req]) -> None:
+    def _sort_randomly(waiting_queue: List[Req]) -> List[Req]:
         """Shuffles the waiting queue randomly."""
         random.shuffle(waiting_queue)
+        return waiting_queue
+
+    # Should be same as fcfs?
+    @staticmethod
+    def _sort_by_virtual_token_counter(waiting_queue: List[Req], vtc_handler: VTCHandler) -> List[Req]:
+        """Sorts the waiting queue based on the virtual token counter."""
+        pass    
 
     @staticmethod
     def _calc_weight(cur_node: TreeNode, node_to_weight: Dict[TreeNode, int]) -> None:

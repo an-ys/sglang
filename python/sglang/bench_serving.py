@@ -1348,10 +1348,14 @@ async def benchmark(
     # Use the first request for all warmup iterations
     test_request = input_requests[0]
 
+    print(lora_names)
+
+
     if lora_names is not None and len(lora_names) != 0:
         lora_name = lora_names[0]
     else:
         lora_name = None
+        exit("Oh no!")
 
     # Create the test input once
     test_input = RequestFuncInput(

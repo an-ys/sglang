@@ -112,6 +112,9 @@ class GenerateReqInput:
     # The uid of LoRA adaptors, should be initialized by tokenizer manager
     lora_id: Optional[Union[List[Optional[str]], Optional[str]]] = None
 
+    # vtc-related fields
+    user_id: Optional[Union[List[Optional[str]], Optional[str]]] = None
+
     # Custom logit processor for advanced sampling control. Must be a serialized instance
     # of `CustomLogitProcessor` in python/sglang/srt/sampling/custom_logit_processor.py
     # Use the processor's `to_str()` method to generate the serialized string.
@@ -456,6 +459,7 @@ class GenerateReqInput:
             modalities=self.modalities[i] if self.modalities else None,
             lora_path=self.lora_path[i] if self.lora_path is not None else None,
             lora_id=self.lora_id[i] if self.lora_id is not None else None,
+            user_id=self.user_id[i] if self.user_id is not None else None,
             custom_logit_processor=(
                 self.custom_logit_processor[i]
                 if self.custom_logit_processor is not None
@@ -507,6 +511,8 @@ class TokenizedGenerateReqInput:
 
     # LoRA related
     lora_id: Optional[str] = None  # None means just use the base model
+    user_id: Optional[str] = None
+
     # The input embeds
     input_embeds: Optional[Union[List[List[List[float]]], List[List[float]]]] = None
 

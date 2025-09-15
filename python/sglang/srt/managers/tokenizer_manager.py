@@ -695,6 +695,7 @@ class TokenizerManager:
                 bootstrap_port=obj.bootstrap_port,
                 bootstrap_room=obj.bootstrap_room,
                 lora_id=obj.lora_id,
+                user_id=obj.user_id,
                 input_embeds=input_embeds,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,

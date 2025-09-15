@@ -422,10 +422,11 @@ class Req:
         token_ids_logprob: List[int] = None,
         stream: bool = False,
         origin_input_ids_unpadded: Optional[Tuple[int]] = None,
-        lora_id: Optional[str] = None,
+        lora_id: Optional[str] = None,        
         input_embeds: Optional[List[List[float]]] = None,
         token_type_ids: List[int] = None,
         session_id: Optional[str] = None,
+        user_id: Optional[str] = None,
         custom_logit_processor: Optional[str] = None,
         return_hidden_states: bool = False,
         eos_token_ids: Optional[Set[int]] = None,
@@ -467,6 +468,7 @@ class Req:
         self.custom_logit_processor = custom_logit_processor
         self.return_hidden_states = return_hidden_states
         self.lora_id = lora_id
+        self.user_id = user_id
 
         # Memory pool info
         self.req_pool_idx: Optional[int] = None

@@ -5,6 +5,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
+from sglang.srt.managers.schedule_policy import CacheAgnosticPolicy, CacheAwarePolicy
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import AbortReq, BatchEmbeddingOut, BatchTokenIDOut
@@ -285,6 +286,12 @@ class SchedulerOutputProcessorMixin:
                 req.grammar.finished = req.finished()
 
         self.set_next_batch_sampling_info_done(batch)
+
+        if self.schedule_policy == CacheAgnosticPolicy.VTC.value:
+            self.vtc_handler.update_counter_for_output_tokens(batch)
+        elif self.schedule_policy == CacheAwarePolicy.DLPM.value:
+            self.dlpm_handler.update_counter_for_output_tokens(batch)        
+
         self.stream_output(batch.reqs, batch.return_logprob)
         self.token_to_kv_pool_allocator.free_group_end()
 

@@ -16,11 +16,12 @@
 import faulthandler
 import logging
 import os
+from pprint import pprint
 import signal
 import sys
 import threading
 import time
-from collections import deque
+from collections import defaultdict, deque
 from concurrent import futures
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -109,6 +110,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
+    CacheAwarePolicy,
     PrefillAdder,
     SchedulePolicy,
 )
@@ -125,6 +127,7 @@ from sglang.srt.managers.scheduler_recv_skipper import SchedulerRecvSkipper
 from sglang.srt.managers.scheduler_update_weights_mixin import (
     SchedulerUpdateWeightsMixin,
 )
+from sglang.srt.managers.schedule_policy import CacheAgnosticPolicy
 from sglang.srt.managers.session_controller import Session
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.tp_worker_overlap_thread import TpModelWorkerClient
@@ -545,6 +548,19 @@ class Scheduler(
 
         self.recv_dp_balance_id_this_term = []
 
+        # VTC stuff
+        if self.schedule_policy == CacheAgnosticPolicy.VTC.value:
+            from sglang.srt.managers.vtc import VTCHandler 
+            self.vtc_handler = VTCHandler()
+
+        if self.schedule_policy == CacheAwarePolicy.DLPM.value:
+            from sglang.srt.managers.dlpm import DLPMHandler 
+            self.dlpm_handler = DLPMHandler()
+
+    
+        # else:
+            # exit(f"Only VTC schedule policy is supported now, got {self.schedule_policy}, but should be {CacheAgnosticPolicy.VTC.value}")
+
     def init_tokenizer(self):
         server_args = self.server_args
         self.is_generation = self.model_config.is_generation
@@ -643,8 +659,8 @@ class Scheduler(
                     not self.enable_hierarchical_cache
                 ), "LoRA radix cache doesn't support hierarchical cache"
                 assert (
-                    self.schedule_policy == "fcfs"
-                ), "LoRA radix cache only supports FCFS policy"
+                    self.schedule_policy == "fcfs" or self.schedule_policy == "vtc"
+                ), "LoRA radix cache only supports FCFS (or VTC) policy"
                 self.tree_cache = LoRARadixCache(
                     req_to_token_pool=self.req_to_token_pool,
                     token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -1124,6 +1140,7 @@ class Scheduler(
                 token_ids_logprob=recv_req.token_ids_logprob,
                 stream=recv_req.stream,
                 lora_id=recv_req.lora_id,
+                user_id=recv_req.user_id,
                 input_embeds=recv_req.input_embeds,
                 custom_logit_processor=recv_req.custom_logit_processor,
                 return_hidden_states=recv_req.return_hidden_states,
@@ -1255,6 +1272,10 @@ class Scheduler(
 
     def _add_request_to_queue(self, req: Req):
         req.queue_time_start = time.perf_counter()
+
+        if self.schedule_policy == CacheAgnosticPolicy.VTC.value:
+            self.vtc_handler.check_counter_lift(self.waiting_queue, req)
+
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
@@ -1570,47 +1591,169 @@ class Scheduler(
         if self.enable_lora:
             lora_set = set([req.lora_id for req in self.running_batch.reqs])
 
-        # Get requests from the waiting queue to a new prefill batch
-        for req in self.waiting_queue:
+        # Get requests from the waiting queue to a new prefill batch    
+        if self.schedule_policy == CacheAgnosticPolicy.VTC.value:
+            active_counters = self.vtc_handler.counters.copy()
+            active_i = defaultdict(int)
 
-            if self.enable_lora and not self.tp_worker.can_run_lora_batch(
-                lora_set
-                | set([req.lora_id for req in adder.can_run_list])
-                | set([req.lora_id])
-            ):
-                self.running_batch.batch_is_full = True
-                break
+            while len(active_counters) > 0:
+                prioritized_user = min(
+                    active_counters, key=lambda x: active_counters[x]
+                )
 
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(running_bs):
-                self.running_batch.batch_is_full = True
-                break
+                user_requests = self.vtc_handler.get_user_requests(self.waiting_queue, prioritized_user)
 
-            if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                # In prefill mode, prealloc queue and transfer queue can also take memory,
-                # so we need to check if the available size for the actual available size.
-                if len(adder.can_run_list) >= self.req_to_token_pool.available_size():
+                # break if user_requests - adder.can_run_list == 0
+                if len([request for request in user_requests if request not in adder.can_run_list]) == 0:
+                    del active_counters[prioritized_user]
+                    continue
+
+                req = user_requests[active_i[prioritized_user]]
+
+                if self.enable_lora and not self.tp_worker.can_run_lora_batch(
+                    lora_set
+                    | set([req.lora_id for req in adder.can_run_list])
+                    | set([req.lora_id])
+                ):
                     self.running_batch.batch_is_full = True
                     break
 
-            if self.enable_hicache_storage:
-                prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
-                if not prefetch_done:
-                    # skip staging requests that are ongoing prefetch
-                    continue
+                if len(adder.can_run_list) >= self.get_num_allocatable_reqs(running_bs):
+                    self.running_batch.batch_is_full = True
+                    break
 
-            req.init_next_round_input(self.tree_cache)
-            res = adder.add_one_req(req, has_chunked_req=(self.chunked_req is not None))
-
-            if res != AddReqResult.CONTINUE:
-                if res == AddReqResult.NO_TOKEN:
-                    if self.enable_hierarchical_cache:
-                        # Set batch_is_full after making sure there are requests that can be served
-                        self.running_batch.batch_is_full = len(
-                            adder.can_run_list
-                        ) > 0 or (not self.running_batch.is_empty())
-                    else:
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    # In prefill mode, prealloc queue and transfer queue can also take memory,
+                    # so we need to check if the available size for the actual available size.
+                    if len(adder.can_run_list) >= self.req_to_token_pool.available_size():
                         self.running_batch.batch_is_full = True
-                break
+                        break
+
+                if self.enable_hicache_storage:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+                    if not prefetch_done:
+                        # skip staging requests that are ongoing prefetch
+                        continue
+
+                req.init_next_round_input(self.tree_cache)
+                res = adder.add_one_req(req, has_chunked_req=(self.chunked_req is not None))
+
+                active_i[prioritized_user] += 1        
+                active_counters, self.vtc_handler.counters = self.vtc_handler.increment_counter_by_input(active_counters, req)
+
+                if res != AddReqResult.CONTINUE:
+                    if res == AddReqResult.NO_TOKEN:
+                        if self.enable_hierarchical_cache:
+                            # Set batch_is_full after making sure there are requests that can be served
+                            self.running_batch.batch_is_full = len(
+                                adder.can_run_list
+                            ) > 0 or (not self.running_batch.is_empty())
+                        else:
+                            self.running_batch.batch_is_full = True
+                    break
+        elif self.schedule_policy == CacheAwarePolicy.DLPM.value:
+            active_waiting_queue = self.waiting_queue.copy()
+
+            skipped_requests = 0
+
+            while len(active_waiting_queue) > skipped_requests:
+                def iterate_waiting_queue():
+                    for req in active_waiting_queue:
+                        current_client = req.user_id
+
+                        if self.enable_lora and not self.tp_worker.can_run_lora_batch(
+                            lora_set
+                            | set([req.lora_id for req in adder.can_run_list])
+                            | set([req.lora_id])
+                        ):
+                            self.running_batch.batch_is_full = True
+                            return True
+
+                        if len(adder.can_run_list) >= self.get_num_allocatable_reqs(running_bs):
+                            self.running_batch.batch_is_full = True
+                            return True
+
+                        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                            # In prefill mode, prealloc queue and transfer queue can also take memory,
+                            # so we need to check if the available size for the actual available size.
+                            if len(adder.can_run_list) >= self.req_to_token_pool.available_size():
+                                self.running_batch.batch_is_full = True
+                                return True
+
+                        if self.enable_hicache_storage:
+                            prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+                            if not prefetch_done:
+                                # skip staging requests that are ongoing prefetch                      
+                                skipped_requests += 1         
+                                continue
+
+                        self.dlpm_handler.check_refill(self.waiting_queue, req)
+                        if self.dlpm_handler.client_is_deficit(current_client):                            
+                            req.init_next_round_input(self.tree_cache)
+                            res = adder.add_one_req(req, has_chunked_req=(self.chunked_req is not None))
+
+                            prefix_length = len(req.prefix_indices)
+                            self.dlpm_handler.increment_counter_by_input(req, prefix_length)
+
+
+                            if req in active_waiting_queue:
+                                active_waiting_queue.remove(req)
+
+
+                            if res != AddReqResult.CONTINUE:
+                                if res == AddReqResult.NO_TOKEN:
+                                    if self.enable_hierarchical_cache:
+                                        # Set batch_is_full after making sure there are requests that can be served
+                                        self.running_batch.batch_is_full = len(
+                                            adder.can_run_list
+                                        ) > 0 or (not self.running_batch.is_empty())
+                                    else:
+                                        self.running_batch.batch_is_full = True
+                                break                            
+                if iterate_waiting_queue():
+                    break
+
+        else:
+            for req in self.waiting_queue:
+                if self.enable_lora and not self.tp_worker.can_run_lora_batch(
+                    lora_set
+                    | set([req.lora_id for req in adder.can_run_list])
+                    | set([req.lora_id])
+                ):
+                    self.running_batch.batch_is_full = True
+                    break
+
+                if len(adder.can_run_list) >= self.get_num_allocatable_reqs(running_bs):
+                    self.running_batch.batch_is_full = True
+                    break
+
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    # In prefill mode, prealloc queue and transfer queue can also take memory,
+                    # so we need to check if the available size for the actual available size.
+                    if len(adder.can_run_list) >= self.req_to_token_pool.available_size():
+                        self.running_batch.batch_is_full = True
+                        break
+
+                if self.enable_hicache_storage:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+                    if not prefetch_done:
+                        # skip staging requests that are ongoing prefetch
+                        continue
+
+                req.init_next_round_input(self.tree_cache)
+                res = adder.add_one_req(req, has_chunked_req=(self.chunked_req is not None))
+
+                if res != AddReqResult.CONTINUE:
+                    if res == AddReqResult.NO_TOKEN:
+                        if self.enable_hierarchical_cache:
+                            # Set batch_is_full after making sure there are requests that can be served
+                            self.running_batch.batch_is_full = len(
+                                adder.can_run_list
+                            ) > 0 or (not self.running_batch.is_empty())
+                        else:
+                            self.running_batch.batch_is_full = True
+                    break            
+
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
